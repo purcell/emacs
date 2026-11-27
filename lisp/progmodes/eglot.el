@@ -1162,7 +1162,7 @@ object."
     :documentation "Generalized boolean inhibiting auto-reconnection if true."
     :accessor eglot--inhibit-autoreconnect)
    (file-watches
-    :documentation "Map (ID -> (watch-descriptor ...)) for `didChangeWatchedFiles'."
+    :documentation "Map (ID -> Map (Dir -> watch-descriptor)) for `didChangeWatchedFiles'."
     :initform (make-hash-table :test #'equal) :accessor eglot--file-watches)
    (managed-buffers
     :initform nil
@@ -1428,8 +1428,7 @@ PRESERVE-BUFFERS as in `eglot-shutdown', which see."
       (eglot--when-live-buffer buffer (eglot--managed-mode-off))))
   ;; Kill any expensive watches
   (maphash (lambda (_id watch-descriptors)
-             (dolist (watch-desc watch-descriptors)
-               (file-notify-rm-watch watch-desc)))
+             (eglot--unwatch-all watch-descriptors))
            (eglot--file-watches server))
   (eglot--sever server)
   ;; Cleanup entries in 'flymake-list-only-diagnostics'
@@ -4566,7 +4565,8 @@ are not added.  Set to nil for unlimited watches.")
     (maphash (lambda (_proj servers)
                (dolist (server servers)
                  (maphash (lambda (_id descs)
-                            (cl-incf count (length descs)))
+                            (when descs
+                              (cl-incf count (hash-table-count descs))))
                           (eglot--file-watches server))))
              eglot--servers-by-project)
     count))
@@ -4635,9 +4635,15 @@ not watching some directories" eglot-max-file-watches)
                ;; registration (bug#81363).  Return nil to stop caller.
                ((at-limit-p) nil)
                (t
-                (push (file-notify-add-watch subdir '(change) #'handle-event)
-                      (gethash id (eglot--file-watches server)))
-                (cl-incf watch-count)))))
+                (let ((watches (or (gethash id (eglot--file-watches server))
+                                   (puthash id
+                                            (make-hash-table :test #'equal)
+                                            (eglot--file-watches server)))))
+                  (unless (hash-table-contains-p subdir watches)
+                    (puthash subdir
+                             (file-notify-add-watch subdir '(change) #'handle-event)
+                             watches)
+                    (cl-incf watch-count)))))))
     (let ((subdirs (cond ((at-limit-p) nil) ; skip costly scan (bug#81363)
                          ((or (null dir) in-root) (subdirs-using-project))
                          (t (condition-case _ (subdirs-using-find)
@@ -4647,6 +4653,15 @@ not watching some directories" eglot-max-file-watches)
                    finally (setq success t))
         (unless success
           (eglot-unregister-capability server 'workspace/didChangeWatchedFiles id))))))
+
+(defun eglot--unwatch-all (watches)
+  "Remove file watch for all the given WATCHES.
+The watches are as found in the values of the `eglot--file-watches'
+hash table."
+  (when watches
+    (maphash (lambda (_dir watch-desc)
+               (file-notify-rm-watch watch-desc))
+             watches)))
 
 (cl-defmethod eglot-register-capability
   (server (method (eql workspace/didChangeWatchedFiles)) id &key watchers
@@ -4689,8 +4704,7 @@ not watching some directories" eglot-max-file-watches)
 (cl-defmethod eglot-unregister-capability
   (server (_method (eql workspace/didChangeWatchedFiles)) id)
   "Handle dynamic unregistration of workspace/didChangeWatchedFiles."
-  (dolist (watch-desc (gethash id (eglot--file-watches server)))
-    (file-notify-rm-watch watch-desc))
+  (eglot--unwatch-all (gethash id (eglot--file-watches server)))
   (remhash id (eglot--file-watches server))
   (list t "OK"))
 
